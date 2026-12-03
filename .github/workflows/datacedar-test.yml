@@ -1,0 +1,93 @@
+name: DataCedar BIST Veri Testi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Python hazırla
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: DataCedar bağlantı ve kapsam testi
+        env:
+          DATACEDAR_API_KEY: ${{ secrets.DATACEDAR_API_KEY }}
+        run: |
+          python -m pip install requests
+          python - <<'PY'
+          import os
+          import time
+          import requests
+          from datetime import datetime, timezone
+
+          BASE = "https://api.datacedar.com/v3"
+          KEY = os.environ.get("DATACEDAR_API_KEY", "")
+          H = {"X-API-Key": KEY, "Accept": "application/json"}
+
+          if not KEY:
+              raise SystemExit("DATACEDAR_API_KEY secret bulunamadı.")
+
+          def get(path, params=None):
+              r = requests.get(
+                  BASE + path, headers=H, params=params, timeout=30
+              )
+              print("HTTP:", r.status_code, path)
+              if not r.ok:
+                  print(r.text[:1000])
+                  r.raise_for_status()
+              return r.json()
+
+          exchanges = get("/exchanges")
+          rows = exchanges.get("data", [])
+          bist = next(
+              (x for x in rows if str(x.get("code", "")).lower() == "bist"),
+              None
+          )
+
+          print("BIST borsa kaydı:", bist)
+          if not bist:
+              raise SystemExit("BIST borsa kaydı bulunamadı.")
+
+          time.sleep(1.1)
+          symbols = get(
+              "/exchanges/bist/symbols",
+              {"limit": 1000, "asset_class": "equity"}
+          )
+          stocks = symbols.get("data", [])
+          print("İlk sayfadaki sembol sayısı:", len(stocks))
+          print("Sayfalama:", symbols.get("pagination"))
+
+          sample = ["bist:THYAO", "bist:GARAN", "bist:ASELS"]
+          time.sleep(1.1)
+          bars = get(
+              "/stocks/bars",
+              {"symbols": ",".join(sample),
+               "timeframe": "1m", "order": "desc", "limit": 2}
+          )
+
+          now = datetime.now(timezone.utc)
+          for sid in sample:
+              items = bars.get("data", {}).get(sid, [])
+              if not items:
+                  print(sid, "VERİ YOK")
+                  continue
+              ts = int(items[0]["ts_ms"]) / 1000
+              stamp = datetime.fromtimestamp(ts, timezone.utc)
+              age = (now - stamp).total_seconds() / 60
+              print(
+                  sid,
+                  "son mum UTC:", stamp.isoformat(),
+                  "yaş dakika:", round(age, 1),
+                  "kapanış:", items[0].get("close"),
+                  "hacim:", items[0].get("volume")
+              )
+
+          print("TEST TAMAMLANDI")
+          PY
+          

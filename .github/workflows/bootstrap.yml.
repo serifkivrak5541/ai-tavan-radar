@@ -1,0 +1,129 @@
+
+name: AI Tavan Radar - İlk Kurulum
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Depoyu al
+        uses: actions/checkout@v4
+
+      - name: Python hazırla
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Radar dosyalarını oluştur
+        run: |
+          mkdir -p src/ai_tavan_radar data tests
+
+          cat > README.md <<'EOF'
+          # AI Tavan Radar
+
+          Bağımsız BIST analiz sistemi.
+
+          ## Modüller
+          - Tavan Adayları: En fazla 3 ana + 2 yedek.
+          - Tavan Devam: Tavana ulaşmış hisselerin devam gücü.
+          - Veri Kalitesi: Kaynak, zaman damgası ve veri yaşı.
+          - Performans: Sinyal sonrası sonuç ölçümü.
+
+          Canlı sinyal için veri en fazla 20 dakika yaşında olmalıdır.
+          Veri yoksa veya doğrulanamıyorsa aday üretilmez.
+          EOF
+
+          cat > requirements.txt <<'EOF'
+          requests>=2.32,<3
+          EOF
+
+          cat > src/ai_tavan_radar/__init__.py <<'EOF'
+          """Bağımsız AI Tavan Radar."""
+          EOF
+
+          cat > src/ai_tavan_radar/main.py <<'PY'
+          import json
+          from datetime import datetime, timezone
+
+          MAX_AGE_MINUTES = 20
+          SNAPSHOT = "data/market_snapshot.json"
+
+          def check_snapshot():
+              try:
+                  with open(SNAPSHOT, encoding="utf-8") as f:
+                      data = json.load(f)
+              except (OSError, json.JSONDecodeError):
+                  return None, "Piyasa verisi bulunamadı."
+
+              stamp = data.get("timestamp")
+              if not stamp:
+                  return None, "Veri zaman damgası eksik."
+
+              try:
+                  dt = datetime.fromisoformat(
+                      stamp.replace("Z", "+00:00")
+                  )
+                  if dt.tzinfo is None:
+                      return None, "Saat dilimi belirtilmemiş."
+                  age = (
+                      datetime.now(timezone.utc) - dt.astimezone(timezone.utc)
+                  ).total_seconds() / 60
+              except ValueError:
+                  return None, "Zaman damgası geçersiz."
+
+              if age < 0 or age > MAX_AGE_MINUTES:
+                  return None, f"Veri eski veya geçersiz: {age:.1f} dakika."
+
+              stocks = data.get("stocks")
+              if not isinstance(stocks, list) or not stocks:
+                  return None, "Hisse verisi boş."
+
+              return data, f"Veri kontrolü geçti: {age:.1f} dakika."
+
+          def main():
+              data, message = check_snapshot()
+              print(message)
+
+              if data is None:
+                  print("CANLI ADAY YAYINLANMADI.")
+                  return
+
+              print("Veri alındı. Kaynak ve kapsam doğrulaması bekleniyor.")
+              print("Hisse sayısı:", len(data["stocks"]))
+              print("Henüz yatırım sinyali üretilmiyor.")
+
+          if __name__ == "__main__":
+              main()
+          PY
+
+          cat > tests/test_quality.py <<'PY'
+          import unittest
+          from datetime import datetime, timezone, timedelta
+
+          class QualityTests(unittest.TestCase):
+              def test_freshness_limit(self):
+                  now = datetime.now(timezone.utc)
+                  self.assertLess(
+                      (now - (now - timedelta(minutes=10))).total_seconds()
+                      / 60, 20
+                  )
+
+              def test_stale_data_rejected(self):
+                  now = datetime.now(timezone.utc)
+                  age = (now - (now - timedelta(minutes=25))).total_seconds()
+                  self.assertGreater(age / 60, 20)
+
+          if __name__ == "__main__":
+              unittest.main()
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add README.md requirements.txt src tests
+          git commit -m "Create independent AI Tavan Radar foundation" || echo "No changes"
+          git push

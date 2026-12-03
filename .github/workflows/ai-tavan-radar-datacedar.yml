@@ -9,62 +9,141 @@ permissions:
 jobs:
   radar:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
+
     steps:
       - name: Python hazirla
         uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
+      - name: Onceki BIST sembol listesini getir
+        uses: actions/cache/restore@v4
+        with:
+          path: cache/bist_symbols.json
+          key: datacedar-bist-symbols-v1
+
       - name: DataCedar ile BIST tara
         env:
           DATACEDAR_API_KEY: ${{ secrets.DATACEDAR_API_KEY }}
         run: |
           python -m pip install --quiet requests
-          mkdir -p reports
+          mkdir -p reports cache
           cat > radar_run.py <<'PY'
-          import os, time, json, math, requests
+          import os
+          import time
+          import json
+          import math
+          import random
+          import requests
           from datetime import datetime, timezone
-          from zoneinfo import ZoneInfo
+          from email.utils import parsedate_to_datetime
 
           BASE = "https://api.datacedar.com/v3"
-          KEY = os.environ.get("DATACEDAR_API_KEY", "")
+          KEY = os.environ.get("DATACEDAR_API_KEY", "").strip()
           if not KEY:
               raise SystemExit("DATACEDAR_API_KEY secret bulunamadi.")
 
           HEADERS = {"X-API-Key": KEY, "Accept": "application/json"}
-          SESSION_TZ = ZoneInfo("Europe/Istanbul")
           MAX_AGE_MIN = 20
-          BATCH = 35
+          BATCH_SIZE = 20
+          REQUEST_PAUSE = 2.0
+          SYMBOL_CACHE = "cache/bist_symbols.json"
           now = datetime.now(timezone.utc)
+          session = requests.Session()
 
-          def api(path, params=None):
-              r = requests.get(BASE + path, headers=HEADERS,
-                               params=params, timeout=35)
-              print("HTTP", r.status_code, path)
-              r.raise_for_status()
-              return r.json()
+          def retry_delay(response, attempt):
+              header = response.headers.get("Retry-After") if response is not None else None
+              if header:
+                  try:
+                      return max(2, min(90, float(header)))
+                  except ValueError:
+                      try:
+                          dt = parsedate_to_datetime(header)
+                          return max(2, min(90, (dt - datetime.now(timezone.utc)).total_seconds()))
+                      except Exception:
+                          pass
+              return min(60, 4 * (2 ** attempt)) + random.uniform(0, 1.5)
 
-          def num(x):
+          def api(path, params=None, attempts=6):
+              url = BASE + path
+              last_error = None
+              for attempt in range(attempts):
+                  try:
+                      response = session.get(url, headers=HEADERS, params=params, timeout=45)
+                      print(f"HTTP {response.status_code} {path} (deneme {attempt + 1}/{attempts})")
+                      if response.status_code == 429 or response.status_code >= 500:
+                          if attempt + 1 < attempts:
+                              delay = retry_delay(response, attempt)
+                              print(f"Sunucu sinirina takildi/gecici hata. {delay:.1f} saniye bekleniyor.")
+                              time.sleep(delay)
+                              continue
+                      response.raise_for_status()
+                      return response.json()
+                  except requests.RequestException as exc:
+                      last_error = exc
+                      if attempt + 1 >= attempts:
+                          break
+                      delay = min(60, 4 * (2 ** attempt)) + random.uniform(0, 1.5)
+                      print(f"Baglanti hatasi: {exc}. {delay:.1f} saniye sonra tekrar.")
+                      time.sleep(delay)
+              raise RuntimeError(f"DataCedar istegi basarisiz: {path}; son hata: {last_error}")
+
+          def num(value):
               try:
-                  v = float(x)
-                  return v if math.isfinite(v) else None
+                  value = float(value)
+                  return value if math.isfinite(value) else None
               except (TypeError, ValueError):
                   return None
 
-          def ts_of(row):
+          def timestamp(row):
               raw = row.get("ts_ms")
               if raw is None:
                   return None
               try:
-                  return datetime.fromtimestamp(float(raw)/1000, timezone.utc)
+                  return datetime.fromtimestamp(float(raw) / 1000, timezone.utc)
               except (TypeError, ValueError, OSError):
                   return None
 
-          def bars_for(symbols, timeframe, limit):
-              out = {}
-              for start in range(0, len(symbols), BATCH):
-                  batch = symbols[start:start+BATCH]
+          def load_symbols():
+              if os.path.exists(SYMBOL_CACHE):
+                  try:
+                      with open(SYMBOL_CACHE, encoding="utf-8") as file:
+                          cached = json.load(file)
+                      if isinstance(cached, list) and len(cached) > 0:
+                          print(f"Onbellekten {len(cached)} BIST sembolu alindi.")
+                          return cached
+                  except Exception as exc:
+                      print("Sembol onbellegi okunamadi, API'den alinacak:", exc)
+
+              print("Sembol onbellegi yok. DataCedar BIST sembol listesi isteniyor.")
+              payload = api(
+                  "/exchanges/bist/symbols",
+                  {"limit": 1000, "asset_class": "equity"}
+              )
+              rows = payload.get("data", [])
+              symbols = []
+              for row in rows:
+                  if not isinstance(row, dict):
+                      continue
+                  raw = row.get("symbol") or row.get("ticker") or row.get("code")
+                  if raw:
+                      value = str(raw).strip()
+                      if value:
+                          symbols.append(value if ":" in value else "bist:" + value)
+              symbols = sorted(set(symbols))
+              if not symbols:
+                  raise RuntimeError("DataCedar BIST sembol listesi bos dondu.")
+              with open(SYMBOL_CACHE, "w", encoding="utf-8") as file:
+                  json.dump(symbols, file, ensure_ascii=False)
+              print(f"DataCedar'dan {len(symbols)} sembol alindi ve onbellege yazildi.")
+              return symbols
+
+          def get_bars(symbols, timeframe, limit):
+              result = {}
+              batches = [symbols[i:i+BATCH_SIZE] for i in range(0, len(symbols), BATCH_SIZE)]
+              for index, batch in enumerate(batches, 1):
+                  print(f"{timeframe} veri grubu {index}/{len(batches)}")
                   payload = api("/stocks/bars", {
                       "symbols": ",".join(batch),
                       "timeframe": timeframe,
@@ -73,136 +152,120 @@ jobs:
                   })
                   data = payload.get("data", {})
                   if isinstance(data, dict):
-                      out.update(data)
-                  time.sleep(1.1)
-              return out
+                      result.update(data)
+                  elif isinstance(data, list):
+                      for row in data:
+                          if isinstance(row, dict):
+                              key = row.get("symbol") or row.get("ticker")
+                              if key:
+                                  result.setdefault(key, []).append(row)
+                  if index < len(batches):
+                      time.sleep(REQUEST_PAUSE)
+              return result
 
-          exch = api("/exchanges")
-          exchanges = exch.get("data", [])
-          if not any(str(x.get("code", "")).lower() == "bist"
-                     for x in exchanges):
-              raise SystemExit("DataCedar BIST borsa kaydi bulunamadi.")
+          symbols = load_symbols()
+          print("Toplam BIST sembolu:", len(symbols))
 
-          sym_payload = api("/exchanges/bist/symbols",
-                            {"limit": 1000, "asset_class": "equity"})
-          raw_symbols = sym_payload.get("data", [])
-          symbols = []
-          for row in raw_symbols:
-              s = row.get("symbol") or row.get("ticker") or row.get("code")
-              if not s:
-                  continue
-              s = str(s).strip()
-              if not s:
-                  continue
-              sid = s if ":" in s else "bist:" + s
-              symbols.append(sid)
-          symbols = sorted(set(symbols))
-          if not symbols:
-              raise SystemExit("BIST sembol listesi bos; tarama durduruldu.")
+          minute_data = get_bars(symbols, "1m", 90)
+          time.sleep(REQUEST_PAUSE)
+          daily_data = get_bars(symbols, "1d", 3)
 
-          print("BIST sembol adedi:", len(symbols))
-          minute = bars_for(symbols, "1m", 90)
-          daily = bars_for(symbols, "1d", 3)
+          fresh_count = 0
+          stale = []
+          unavailable = []
+          candidates = []
+          continuations = []
 
-          checked, unavailable, stale = 0, [], []
-          candidates, continuations = [], []
-
-          for sid in symbols:
-              mrows = minute.get(sid) or []
-              drows = daily.get(sid) or []
-              if not isinstance(mrows, list) or len(mrows) < 6:
-                  unavailable.append(sid)
+          for symbol in symbols:
+              minute_rows = minute_data.get(symbol) or minute_data.get(symbol.replace("bist:", "")) or []
+              daily_rows = daily_data.get(symbol) or daily_data.get(symbol.replace("bist:", "")) or []
+              if not isinstance(minute_rows, list) or len(minute_rows) < 6:
+                  unavailable.append(symbol)
                   continue
 
-              mrows = sorted(mrows, key=lambda x: x.get("ts_ms", 0))
-              latest = mrows[-1]
-              stamp = ts_of(latest)
+              minute_rows = sorted(minute_rows, key=lambda row: row.get("ts_ms", 0))
+              latest = minute_rows[-1]
+              stamp = timestamp(latest)
               if stamp is None:
-                  unavailable.append(sid)
+                  unavailable.append(symbol)
                   continue
-              age = (now - stamp).total_seconds()/60
+
+              age = (now - stamp).total_seconds() / 60
               if age < 0 or age > MAX_AGE_MIN:
-                  stale.append({"symbol": sid, "age_min": round(age, 1)})
+                  stale.append({"symbol": symbol, "age_min": round(age, 1)})
                   continue
 
-              # Gerekli OHLCV alanlari yoksa hisseyi sinyale sokma.
-              closes = [num(x.get("close")) for x in mrows]
-              highs = [num(x.get("high")) for x in mrows]
-              lows = [num(x.get("low")) for x in mrows]
-              opens = [num(x.get("open")) for x in mrows]
-              vols = [num(x.get("volume")) for x in mrows]
-              if any(x is None for x in [closes[-1], highs[-1],
-                                         lows[-1], vols[-1]]):
-                  unavailable.append(sid)
+              closes = [num(row.get("close")) for row in minute_rows]
+              highs = [num(row.get("high")) for row in minute_rows]
+              lows = [num(row.get("low")) for row in minute_rows]
+              opens = [num(row.get("open")) for row in minute_rows]
+              volumes = [num(row.get("volume")) for row in minute_rows]
+
+              valid = [
+                  (o, h, l, c, v)
+                  for o, h, l, c, v in zip(opens, highs, lows, closes, volumes)
+                  if None not in (o, h, l, c, v)
+              ]
+              if len(valid) < 25:
+                  unavailable.append(symbol)
                   continue
 
-              valid = [(o,h,l,c,v) for o,h,l,c,v in
-                       zip(opens, highs, lows, closes, vols)
-                       if None not in (o,h,l,c,v)]
-              if len(valid) < 6:
-                  unavailable.append(sid)
+              daily_rows = sorted(daily_rows, key=lambda row: row.get("ts_ms", 0))
+              daily_closes = [num(row.get("close")) for row in daily_rows]
+              if len(daily_closes) < 2 or daily_closes[-2] is None or daily_closes[-2] <= 0:
+                  unavailable.append(symbol)
                   continue
 
-              # Gunluk degisim icin onceki gun kapanisi sart.
-              drows = sorted(drows, key=lambda x: x.get("ts_ms", 0))
-              dcloses = [num(x.get("close")) for x in drows]
-              if len(dcloses) < 2 or dcloses[-2] is None or dcloses[-2] <= 0:
-                  unavailable.append(sid)
-                  continue
+              last_price = valid[-1][3]
+              change = (last_price / daily_closes[-2] - 1) * 100
+              session_high = max(row[1] for row in valid)
+              session_low = min(row[2] for row in valid)
+              spread = session_high - session_low
+              close_position = (last_price - session_low) / spread if spread > 0 else 0
+              pullback = (session_high - last_price) / session_high * 100 if session_high > 0 else 99
 
-              prev_close = dcloses[-2]
-              last_close = closes[-1]
-              change = (last_close / prev_close - 1) * 100
-              day_high = max(x[1] for x in valid)
-              day_low = min(x[2] for x in valid)
-              day_open = valid[0][0]
-              spread = day_high - day_low
-              close_pos = ((last_close-day_low)/spread) if spread > 0 else 0
-              pullback = ((day_high-last_close)/day_high*100) if day_high > 0 else 99
-
-              # Son 5 dakikanin ortalama hacmi / onceki 20 dakikanin
-              # ortalama dakika hacmi. Eksik hacimde sinyal uretme.
-              v5 = [x[4] for x in valid[-5:]]
-              vprev = [x[4] for x in valid[-25:-5]]
-              if len(v5) < 5 or len(vprev) < 10:
-                  unavailable.append(sid)
-                  continue
-              base_vol = sum(vprev)/len(vprev)
-              vol_ratio = (sum(v5)/len(v5))/base_vol if base_vol > 0 else 0
+              recent_volumes = [row[4] for row in valid[-5:]]
+              previous_volumes = [row[4] for row in valid[-25:-5]]
+              base_volume = sum(previous_volumes) / len(previous_volumes)
+              volume_ratio = (sum(recent_volumes) / len(recent_volumes)) / base_volume if base_volume > 0 else 0
 
               item = {
-                  "symbol": sid.replace("bist:", ""),
+                  "symbol": symbol.replace("bist:", ""),
+                  "price": last_price,
                   "change_pct": round(change, 3),
-                  "volume_ratio": round(vol_ratio, 3),
-                  "close_position": round(close_pos, 3),
+                  "volume_ratio": round(volume_ratio, 3),
+                  "close_position": round(close_position, 3),
                   "pullback_from_high_pct": round(pullback, 3),
-                  "price": last_close,
                   "timestamp_utc": stamp.isoformat(),
                   "age_min": round(age, 1)
               }
-              checked += 1
-              if 0 < change < 9 and vol_ratio >= 1.5 and close_pos >= .70:
-                  score = (35 if vol_ratio >= 3 else 25 if vol_ratio >= 2
-                           else 15) + (25 if close_pos >= .85 else 15) + min(change, 8.9)*2
+              fresh_count += 1
+
+              if 0 < change < 9 and volume_ratio >= 1.5 and close_position >= 0.70:
+                  score = (35 if volume_ratio >= 3 else 25 if volume_ratio >= 2 else 15)
+                  score += 25 if close_position >= 0.85 else 15
+                  score += min(change, 8.9) * 2
                   if score >= 30:
                       item["score"] = round(score, 1)
                       candidates.append(item)
-              if change >= 9 and pullback <= 1.5 and vol_ratio >= 1.5 and close_pos >= .70:
-                  score = (35 if vol_ratio >= 3 else 25 if vol_ratio >= 2
-                           else 15) + (25 if close_pos >= .85 else 15)
-                  score += 30 if pullback <= .5 else 20 if pullback <= 1 else 10
+
+              if change >= 9 and pullback <= 1.5 and volume_ratio >= 1.5 and close_position >= 0.70:
+                  score = (35 if volume_ratio >= 3 else 25 if volume_ratio >= 2 else 15)
+                  score += 25 if close_position >= 0.85 else 15
+                  score += 30 if pullback <= 0.5 else 20 if pullback <= 1 else 10
                   if score >= 40:
                       item["score"] = round(score, 1)
                       continuations.append(item)
 
-          candidates.sort(key=lambda x: x["score"], reverse=True)
-          continuations.sort(key=lambda x: x["score"], reverse=True)
+          candidates.sort(key=lambda item: item["score"], reverse=True)
+          continuations.sort(key=lambda item: item["score"], reverse=True)
+
           report = {
               "generated_at_utc": now.isoformat(),
               "source": "DataCedar",
               "max_age_minutes": MAX_AGE_MIN,
               "universe_count": len(symbols),
-              "checked_fresh_count": checked,
+              "fresh_checked_count": fresh_count,
               "stale_count": len(stale),
               "unavailable_count": len(unavailable),
               "tavan_adaylari": {
@@ -210,29 +273,39 @@ jobs:
                   "yedek": candidates[3:5]
               },
               "tavan_devam": continuations,
-              "stale_examples": stale[:30],
+              "stale_examples": stale[:50],
               "unavailable_examples": unavailable[:50],
               "warning": (
-                  "DataCedar dakika verisi gecikmeli/yayin sonrasi olabilir. "
-                  "20 dk tazelik kosulu saglanmayan semboller sinyale alinmadi. "
-                  "Bu ilk entegrasyon denemesidir; emir/yatirim tavsiyesi degildir."
+                  "Yalnizca 20 dakika veya daha yeni dakika verileri sinyale alindi. "
+                  "DataCedar dakika verisinin canli seans icinde guncellendigi ayrica dogrulanmalidir. "
+                  "Bu rapor otomatik analizdir; yatirim tavsiyesi veya emir degildir."
               )
           }
-          with open("reports/latest.json", "w", encoding="utf-8") as f:
-              json.dump(report, f, ensure_ascii=False, indent=2)
+
+          with open("reports/latest.json", "w", encoding="utf-8") as file:
+              json.dump(report, file, ensure_ascii=False, indent=2)
+
           print(json.dumps({
               "universe": len(symbols),
-              "fresh_checked": checked,
+              "fresh_checked": fresh_count,
               "stale": len(stale),
               "unavailable": len(unavailable),
-              "tavan_ana": [x["symbol"] for x in candidates[:3]],
-              "tavan_yedek": [x["symbol"] for x in candidates[3:5]],
-              "tavan_devam": [x["symbol"] for x in continuations]
+              "tavan_ana": [item["symbol"] for item in candidates[:3]],
+              "tavan_yedek": [item["symbol"] for item in candidates[3:5]],
+              "tavan_devam": [item["symbol"] for item in continuations]
           }, ensure_ascii=False, indent=2))
           PY
           python radar_run.py
 
+      - name: BIST sembol onbellegini kaydet
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: cache/bist_symbols.json
+          key: datacedar-bist-symbols-v1
+
       - name: Raporu artifact olarak yayinla
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: ai-tavan-radar-raporu

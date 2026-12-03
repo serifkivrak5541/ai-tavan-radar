@@ -1,0 +1,240 @@
+name: AI Tavan Radar - DataCedar Tarama
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Python hazirla
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: DataCedar ile BIST tara
+        env:
+          DATACEDAR_API_KEY: ${{ secrets.DATACEDAR_API_KEY }}
+        run: |
+          python -m pip install --quiet requests
+          mkdir -p reports
+          cat > radar_run.py <<'PY'
+          import os, time, json, math, requests
+          from datetime import datetime, timezone
+          from zoneinfo import ZoneInfo
+
+          BASE = "https://api.datacedar.com/v3"
+          KEY = os.environ.get("DATACEDAR_API_KEY", "")
+          if not KEY:
+              raise SystemExit("DATACEDAR_API_KEY secret bulunamadi.")
+
+          HEADERS = {"X-API-Key": KEY, "Accept": "application/json"}
+          SESSION_TZ = ZoneInfo("Europe/Istanbul")
+          MAX_AGE_MIN = 20
+          BATCH = 35
+          now = datetime.now(timezone.utc)
+
+          def api(path, params=None):
+              r = requests.get(BASE + path, headers=HEADERS,
+                               params=params, timeout=35)
+              print("HTTP", r.status_code, path)
+              r.raise_for_status()
+              return r.json()
+
+          def num(x):
+              try:
+                  v = float(x)
+                  return v if math.isfinite(v) else None
+              except (TypeError, ValueError):
+                  return None
+
+          def ts_of(row):
+              raw = row.get("ts_ms")
+              if raw is None:
+                  return None
+              try:
+                  return datetime.fromtimestamp(float(raw)/1000, timezone.utc)
+              except (TypeError, ValueError, OSError):
+                  return None
+
+          def bars_for(symbols, timeframe, limit):
+              out = {}
+              for start in range(0, len(symbols), BATCH):
+                  batch = symbols[start:start+BATCH]
+                  payload = api("/stocks/bars", {
+                      "symbols": ",".join(batch),
+                      "timeframe": timeframe,
+                      "order": "desc",
+                      "limit": limit
+                  })
+                  data = payload.get("data", {})
+                  if isinstance(data, dict):
+                      out.update(data)
+                  time.sleep(1.1)
+              return out
+
+          exch = api("/exchanges")
+          exchanges = exch.get("data", [])
+          if not any(str(x.get("code", "")).lower() == "bist"
+                     for x in exchanges):
+              raise SystemExit("DataCedar BIST borsa kaydi bulunamadi.")
+
+          sym_payload = api("/exchanges/bist/symbols",
+                            {"limit": 1000, "asset_class": "equity"})
+          raw_symbols = sym_payload.get("data", [])
+          symbols = []
+          for row in raw_symbols:
+              s = row.get("symbol") or row.get("ticker") or row.get("code")
+              if not s:
+                  continue
+              s = str(s).strip()
+              if not s:
+                  continue
+              sid = s if ":" in s else "bist:" + s
+              symbols.append(sid)
+          symbols = sorted(set(symbols))
+          if not symbols:
+              raise SystemExit("BIST sembol listesi bos; tarama durduruldu.")
+
+          print("BIST sembol adedi:", len(symbols))
+          minute = bars_for(symbols, "1m", 90)
+          daily = bars_for(symbols, "1d", 3)
+
+          checked, unavailable, stale = 0, [], []
+          candidates, continuations = [], []
+
+          for sid in symbols:
+              mrows = minute.get(sid) or []
+              drows = daily.get(sid) or []
+              if not isinstance(mrows, list) or len(mrows) < 6:
+                  unavailable.append(sid)
+                  continue
+
+              mrows = sorted(mrows, key=lambda x: x.get("ts_ms", 0))
+              latest = mrows[-1]
+              stamp = ts_of(latest)
+              if stamp is None:
+                  unavailable.append(sid)
+                  continue
+              age = (now - stamp).total_seconds()/60
+              if age < 0 or age > MAX_AGE_MIN:
+                  stale.append({"symbol": sid, "age_min": round(age, 1)})
+                  continue
+
+              # Gerekli OHLCV alanlari yoksa hisseyi sinyale sokma.
+              closes = [num(x.get("close")) for x in mrows]
+              highs = [num(x.get("high")) for x in mrows]
+              lows = [num(x.get("low")) for x in mrows]
+              opens = [num(x.get("open")) for x in mrows]
+              vols = [num(x.get("volume")) for x in mrows]
+              if any(x is None for x in [closes[-1], highs[-1],
+                                         lows[-1], vols[-1]]):
+                  unavailable.append(sid)
+                  continue
+
+              valid = [(o,h,l,c,v) for o,h,l,c,v in
+                       zip(opens, highs, lows, closes, vols)
+                       if None not in (o,h,l,c,v)]
+              if len(valid) < 6:
+                  unavailable.append(sid)
+                  continue
+
+              # Gunluk degisim icin onceki gun kapanisi sart.
+              drows = sorted(drows, key=lambda x: x.get("ts_ms", 0))
+              dcloses = [num(x.get("close")) for x in drows]
+              if len(dcloses) < 2 or dcloses[-2] is None or dcloses[-2] <= 0:
+                  unavailable.append(sid)
+                  continue
+
+              prev_close = dcloses[-2]
+              last_close = closes[-1]
+              change = (last_close / prev_close - 1) * 100
+              day_high = max(x[1] for x in valid)
+              day_low = min(x[2] for x in valid)
+              day_open = valid[0][0]
+              spread = day_high - day_low
+              close_pos = ((last_close-day_low)/spread) if spread > 0 else 0
+              pullback = ((day_high-last_close)/day_high*100) if day_high > 0 else 99
+
+              # Son 5 dakikanin ortalama hacmi / onceki 20 dakikanin
+              # ortalama dakika hacmi. Eksik hacimde sinyal uretme.
+              v5 = [x[4] for x in valid[-5:]]
+              vprev = [x[4] for x in valid[-25:-5]]
+              if len(v5) < 5 or len(vprev) < 10:
+                  unavailable.append(sid)
+                  continue
+              base_vol = sum(vprev)/len(vprev)
+              vol_ratio = (sum(v5)/len(v5))/base_vol if base_vol > 0 else 0
+
+              item = {
+                  "symbol": sid.replace("bist:", ""),
+                  "change_pct": round(change, 3),
+                  "volume_ratio": round(vol_ratio, 3),
+                  "close_position": round(close_pos, 3),
+                  "pullback_from_high_pct": round(pullback, 3),
+                  "price": last_close,
+                  "timestamp_utc": stamp.isoformat(),
+                  "age_min": round(age, 1)
+              }
+              checked += 1
+              if 0 < change < 9 and vol_ratio >= 1.5 and close_pos >= .70:
+                  score = (35 if vol_ratio >= 3 else 25 if vol_ratio >= 2
+                           else 15) + (25 if close_pos >= .85 else 15) + min(change, 8.9)*2
+                  if score >= 30:
+                      item["score"] = round(score, 1)
+                      candidates.append(item)
+              if change >= 9 and pullback <= 1.5 and vol_ratio >= 1.5 and close_pos >= .70:
+                  score = (35 if vol_ratio >= 3 else 25 if vol_ratio >= 2
+                           else 15) + (25 if close_pos >= .85 else 15)
+                  score += 30 if pullback <= .5 else 20 if pullback <= 1 else 10
+                  if score >= 40:
+                      item["score"] = round(score, 1)
+                      continuations.append(item)
+
+          candidates.sort(key=lambda x: x["score"], reverse=True)
+          continuations.sort(key=lambda x: x["score"], reverse=True)
+          report = {
+              "generated_at_utc": now.isoformat(),
+              "source": "DataCedar",
+              "max_age_minutes": MAX_AGE_MIN,
+              "universe_count": len(symbols),
+              "checked_fresh_count": checked,
+              "stale_count": len(stale),
+              "unavailable_count": len(unavailable),
+              "tavan_adaylari": {
+                  "ana": candidates[:3],
+                  "yedek": candidates[3:5]
+              },
+              "tavan_devam": continuations,
+              "stale_examples": stale[:30],
+              "unavailable_examples": unavailable[:50],
+              "warning": (
+                  "DataCedar dakika verisi gecikmeli/yayin sonrasi olabilir. "
+                  "20 dk tazelik kosulu saglanmayan semboller sinyale alinmadi. "
+                  "Bu ilk entegrasyon denemesidir; emir/yatirim tavsiyesi degildir."
+              )
+          }
+          with open("reports/latest.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, ensure_ascii=False, indent=2)
+          print(json.dumps({
+              "universe": len(symbols),
+              "fresh_checked": checked,
+              "stale": len(stale),
+              "unavailable": len(unavailable),
+              "tavan_ana": [x["symbol"] for x in candidates[:3]],
+              "tavan_yedek": [x["symbol"] for x in candidates[3:5]],
+              "tavan_devam": [x["symbol"] for x in continuations]
+          }, ensure_ascii=False, indent=2))
+          PY
+          python radar_run.py
+
+      - name: Raporu artifact olarak yayinla
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-tavan-radar-raporu
+          path: reports/latest.json
+          retention-days: 30

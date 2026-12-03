@@ -1,0 +1,161 @@
+name: AI Tavan Radar - Otomatik Kurulum
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  kur:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: İki analiz motorunu oluştur
+        run: |
+          mkdir -p src/ai_tavan_radar tests
+
+          cat > src/ai_tavan_radar/engines.py <<'PY'
+          def aday_puani(h):
+              change = h.get("change_pct")
+              volume = h.get("volume_ratio")
+              position = h.get("close_position")
+
+              if not all(isinstance(x, (int, float)) for x in
+                         [change, volume, position]):
+                  return None
+
+              if not 0 <= position <= 1 or volume <= 0:
+                  return None
+
+              score = 0
+              score += 35 if volume >= 3 else 25 if volume >= 2 else 15 if volume >= 1.5 else 0
+              score += 25 if position >= .85 else 15 if position >= .70 else 0
+              return score
+
+          def tavan_adaylari(stocks):
+              results = []
+
+              for h in stocks:
+                  change = h.get("change_pct")
+                  score = aday_puani(h)
+
+                  if score is None or not isinstance(change, (int, float)):
+                      continue
+
+                  if 0 < change < 9:
+                      score += min(change, 8.9) * 2
+                      if score >= 30:
+                          results.append({
+                              "symbol": h.get("symbol"),
+                              "score": round(score, 1)
+                          })
+
+              results.sort(key=lambda x: x["score"], reverse=True)
+
+              return {
+                  "ana": results[:3],
+                  "yedek": results[3:5]
+              }
+
+          def tavan_devam(stocks):
+              results = []
+
+              for h in stocks:
+                  change = h.get("change_pct")
+                  pullback = h.get("pullback_from_high_pct")
+                  score = aday_puani(h)
+
+                  if score is None:
+                      continue
+
+                  if not isinstance(change, (int, float)):
+                      continue
+
+                  if not isinstance(pullback, (int, float)):
+                      continue
+
+                  if change < 9 or pullback < 0:
+                      continue
+
+                  if pullback <= .5:
+                      score += 30
+                  elif pullback <= 1:
+                      score += 20
+                  elif pullback <= 1.5:
+                      score += 10
+                  else:
+                      continue
+
+                  if score >= 40:
+                      results.append({
+                          "symbol": h.get("symbol"),
+                          "score": round(score, 1),
+                          "pullback": pullback
+                      })
+
+              return sorted(
+                  results,
+                  key=lambda x: x["score"],
+                  reverse=True
+              )
+          PY
+
+          cat > tests/test_engines.py <<'PY'
+          import unittest
+          from src.ai_tavan_radar.engines import (
+              tavan_adaylari, tavan_devam
+          )
+
+          class RadarTests(unittest.TestCase):
+              def test_ana_yedek_limiti(self):
+                  stocks = [
+                      {
+                          "symbol": f"TEST{i}",
+                          "change_pct": 5 + i / 10,
+                          "volume_ratio": 3,
+                          "close_position": .95
+                      }
+                      for i in range(8)
+                  ]
+                  result = tavan_adaylari(stocks)
+                  self.assertLessEqual(len(result["ana"]), 3)
+                  self.assertLessEqual(len(result["yedek"]), 2)
+
+              def test_devam_modu(self):
+                  stocks = [{
+                      "symbol": "TEST",
+                      "change_pct": 9.5,
+                      "volume_ratio": 3,
+                      "close_position": .95,
+                      "pullback_from_high_pct": .3
+                  }]
+                  self.assertEqual(len(tavan_devam(stocks)), 1)
+
+              def test_eksik_veride_aday_yok(self):
+                  self.assertEqual(
+                      tavan_adaylari([{"symbol": "TEST"}])["ana"], []
+                  )
+
+          if __name__ == "__main__":
+              unittest.main()
+          PY
+
+          touch src/ai_tavan_radar/__init__.py
+
+      - name: Motor testleri
+        run: python -m unittest discover -s tests -v
+
+      - name: Dosyaları kaydet
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add src tests
+          git commit -m "Build dual AI Tavan analysis engines" || echo "No changes"
+          git push
+          

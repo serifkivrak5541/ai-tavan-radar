@@ -1,0 +1,152 @@
+name: DataCedar Veri Kalitesi Testi
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Python hazirla
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: DataCedar 1m ve 5m veri kalitesini olc
+        env:
+          DATACEDAR_API_KEY: ${{ secrets.DATACEDAR_API_KEY }}
+        run: |
+          python -m pip install --quiet requests
+          mkdir -p reports
+          cat > datacedar_quality_test.py <<'PY'
+          import os, json, time, requests
+          from datetime import datetime, timezone, timedelta
+
+          KEY = os.environ.get("DATACEDAR_API_KEY", "").strip()
+          if not KEY:
+              raise SystemExit("DATACEDAR_API_KEY GitHub Secret bulunamadi.")
+
+          BASE = "https://api.datacedar.com/v3"
+          SYMBOLS = ["bist:THYAO", "bist:ASELS", "bist:TUPRS"]
+          HEADERS = {"X-API-Key": KEY, "Accept": "application/json"}
+          SESSION = requests.Session()
+
+          def parse_ms(value):
+              try:
+                  return datetime.fromtimestamp(int(value) / 1000, timezone.utc)
+              except (TypeError, ValueError, OverflowError, OSError):
+                  return None
+
+          def call_bars(timeframe):
+              response = SESSION.get(
+                  BASE + "/stocks/bars",
+                  headers=HEADERS,
+                  params={
+                      "symbols": ",".join(SYMBOLS),
+                      "timeframe": timeframe,
+                      "order": "desc",
+                      "limit": 10
+                  },
+                  timeout=30
+              )
+              print(
+                  f"HTTP {response.status_code} timeframe={timeframe} "
+                  f"rate_limit={response.headers.get('X-RateLimit-Limit')} "
+                  f"remaining={response.headers.get('X-RateLimit-Remaining')}"
+              )
+              response.raise_for_status()
+              payload = response.json()
+              if not isinstance(payload, dict) or not isinstance(payload.get("data"), dict):
+                  raise RuntimeError(f"{timeframe}: beklenmeyen data formati")
+              return payload
+
+          def inspect(payload, timeframe):
+              now = datetime.now(timezone.utc)
+              duration = timedelta(minutes=1 if timeframe == "1m" else 5)
+              data = payload.get("data", {})
+              result = {}
+
+              for symbol in SYMBOLS:
+                  rows = data.get(symbol, [])
+                  if not isinstance(rows, list) or not rows:
+                      result[symbol] = {"status": "VERI_YOK", "bar_count": 0}
+                      continue
+
+                  rows = sorted(
+                      [r for r in rows if isinstance(r, dict)],
+                      key=lambda r: int(r.get("ts_ms", 0) or 0)
+                  )
+                  row = rows[-1]
+                  stamp = parse_ms(row.get("ts_ms"))
+
+                  if stamp is None:
+                      result[symbol] = {
+                          "status": "ZAMAN_DAMGASI_YOK",
+                          "bar_count": len(rows)
+                      }
+                      continue
+
+                  # ts_ms mumun baslangicidir; kapanis zamani icin mum suresi eklenir.
+                  bar_end = stamp + duration
+                  age = (now - bar_end).total_seconds() / 60
+                  volume = row.get("volume")
+                  trade_count = row.get("trade_count")
+
+                  result[symbol] = {
+                      "status": "OK" if 0 <= age <= 20 else "ESKI_VEYA_GELECEK_ZAMAN",
+                      "bar_count": len(rows),
+                      "bar_open_utc": stamp.isoformat(),
+                      "estimated_bar_end_utc": bar_end.isoformat(),
+                      "age_after_estimated_bar_end_minutes": round(age, 2),
+                      "open": row.get("open"),
+                      "high": row.get("high"),
+                      "low": row.get("low"),
+                      "close": row.get("close"),
+                      "volume": volume,
+                      "trade_count": trade_count,
+                      "volume_present": volume not in (None, ""),
+                      "trade_count_present": trade_count not in (None, "")
+                  }
+
+              return result
+
+          report = {
+              "checked_at_utc": datetime.now(timezone.utc).isoformat(),
+              "source": "DataCedar",
+              "symbols": SYMBOLS,
+              "max_age_minutes": 20,
+              "tests": {}
+          }
+
+          for timeframe in ("1m", "5m"):
+              payload = call_bars(timeframe)
+              meta = payload.get("meta", {})
+              report["tests"][timeframe] = {
+                  "meta": {
+                      "timestamp": meta.get("timestamp") if isinstance(meta, dict) else None,
+                      "attribution": meta.get("attribution") if isinstance(meta, dict) else None
+                  },
+                  "symbols": inspect(payload, timeframe)
+              }
+              time.sleep(1.2)
+
+          with open("reports/datacedar-quality.json", "w", encoding="utf-8") as f:
+              json.dump(report, f, ensure_ascii=False, indent=2)
+
+          print("\n=== DATACEDAR KALITE OZETI ===")
+          print(json.dumps(report, ensure_ascii=False, indent=2))
+          PY
+          python datacedar_quality_test.py
+
+      - name: Test raporunu sakla
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: datacedar-veri-kalite-raporu
+          path: reports/datacedar-quality.json
+          if-no-files-found: ignore
+          retention-days: 14
